@@ -1,0 +1,141 @@
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: frontend
+  namespace: ecommerce
+  labels:
+    app: frontend
+spec:
+  type: {{ .Values.frontend.service.type }}
+  selector:
+    app: frontend
+  ports:
+    - name: http
+      port: {{ .Values.frontend.service.port }}
+      targetPort: {{ .Values.frontend.service.port }}
+      protocol: TCP
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: catalog-api
+  namespace: ecommerce
+  labels:
+    app: catalog-api
+  annotations:
+    # Tell Prometheus to scrape this service (used by ServiceMonitor)
+    prometheus.io/scrape: "true"
+    prometheus.io/port: "8000"
+    prometheus.io/path: "/metrics"
+spec:
+  type: {{ .Values.catalogApi.service.type }}
+  selector:
+    app: catalog-api
+  ports:
+    - name: http
+      port: {{ .Values.catalogApi.service.port }}
+      targetPort: {{ .Values.catalogApi.service.port }}
+      protocol: TCP
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: cart-api
+  namespace: ecommerce
+  labels:
+    app: cart-api
+spec:
+  type: {{ .Values.cartApi.service.type }}
+  selector:
+    app: cart-api
+  ports:
+    - name: http
+      port: {{ .Values.cartApi.service.port }}
+      targetPort: {{ .Values.cartApi.service.port }}
+      protocol: TCP
+
+---
+{{- if .Values.ingress.enabled }}
+# AWS ALB Ingress — provisioned by the AWS Load Balancer Controller
+# Routes all traffic through the public ALB, then to the frontend ClusterIP
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: ecommerce-ingress
+  namespace: ecommerce
+  annotations:
+    {{- range $k, $v := .Values.ingress.annotations }}
+    {{ $k }}: {{ $v | quote }}
+    {{- end }}
+spec:
+  ingressClassName: {{ .Values.ingress.className }}
+  rules:
+    - host: {{ .Values.ingress.host }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: frontend
+                port:
+                  number: {{ .Values.frontend.service.port }}
+{{- end }}
+
+---
+{{- if .Values.catalogApi.serviceMonitor.enabled }}
+# Prometheus ServiceMonitor — tells Prometheus how to scrape the catalog-api
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: catalog-api
+  namespace: ecommerce
+  labels:
+    release: prometheus   # Must match the Prometheus helm release label
+spec:
+  selector:
+    matchLabels:
+      app: catalog-api
+  endpoints:
+    - port: http
+      path: {{ .Values.catalogApi.serviceMonitor.path }}
+      interval: {{ .Values.catalogApi.serviceMonitor.interval }}
+{{- end }}
+
+---
+# HorizontalPodAutoscaler — scales pods under load
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: catalog-api-hpa
+  namespace: ecommerce
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: catalog-api
+  minReplicas: {{ .Values.catalogApi.autoscaling.minReplicas }}
+  maxReplicas: {{ .Values.catalogApi.autoscaling.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.catalogApi.autoscaling.targetCPUUtilizationPercentage }}
+
+---
+# PodDisruptionBudget — ensures at least 1 pod stays up during node drains
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: catalog-api-pdb
+  namespace: ecommerce
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: catalog-api
